@@ -9,10 +9,10 @@ impl BackendEngine {
     }
 
     pub fn press_key(&mut self, keycode: KeyCode) {
-        println!("Dummy: Sending key press for code: {}", keycode.character);
+        println!("Dummy: Sending key press: {}", keycode.name);
     }
 
     pub fn release_key(&mut self, keycode: KeyCode) {
-        println!("Dummy: Sending key release for code: {}", keycode.character);
+        println!("Dummy: Sending key release: {}", keycode.name);
     }
 }

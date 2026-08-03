@@ -1,14 +1,10 @@
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{self, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, renderer};
-use iced::theme::palette;
-use iced::{Background, Border, Event, Padding, Shadow, Theme, border, mouse, touch, window};
+use iced::{Background, Border, Event, Padding, Shadow, mouse, touch, window};
 use iced::{Color, Element, Length, Rectangle, Size};
 
-pub struct KeyButton<'a, Message, Theme, Renderer>
-where
-    Theme: Catalog,
-{
+pub struct KeyButton<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     width: Length,
     height: Length,
@@ -16,14 +12,12 @@ where
     on_press: Option<Message>,
     on_release: Option<Message>,
     clip: bool,
-    class: Theme::Class<'a>,
+    style_fn: Box<dyn Fn(&Theme, Status) -> Style + 'a>,
     status: Option<Status>,
+    is_toggled: bool,
 }
 
-impl<'a, Message, Theme, Renderer> KeyButton<'a, Message, Theme, Renderer>
-where
-    Theme: Catalog,
-{
+impl<'a, Message, Theme, Renderer> KeyButton<'a, Message, Theme, Renderer> {
     pub fn new(
         content: impl Into<Element<'a, Message, Theme, Renderer>>,
     ) -> KeyButton<'a, Message, Theme, Renderer> {
@@ -35,8 +29,9 @@ where
             height: Length::Shrink,
             padding: DEFAULT_PADDING,
             clip: false,
-            class: Theme::default(),
+            style_fn: Box::new(|_theme, _status| Style::default()),
             status: None,
+            is_toggled: false,
         }
     }
 
@@ -46,10 +41,6 @@ where
     }
     pub fn height(mut self, height: Length) -> Self {
         self.height = height;
-        self
-    }
-    pub fn class(mut self, class: Theme::Class<'a>) -> Self {
-        self.class = class;
         self
     }
     pub fn status(mut self, status: Option<Status>) -> Self {
@@ -65,11 +56,8 @@ where
         self
     }
     #[must_use]
-    pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self
-    where
-        Theme::Class<'a>: From<StyleFn<'a, Theme>>,
-    {
-        self.class = (Box::new(style) as StyleFn<'a, Theme>).into();
+    pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self {
+        self.style_fn = Box::new(style);
         self
     }
     pub fn on_press(mut self, on_press: Message) -> Self {
@@ -78,6 +66,10 @@ where
     }
     pub fn on_release(mut self, on_release: Message) -> Self {
         self.on_release = Some(on_release);
+        self
+    }
+    pub fn set_toggled(mut self, is_toggled: bool) -> Self {
+        self.is_toggled = is_toggled;
         self
     }
 }
@@ -91,7 +83,6 @@ impl<'a, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for KeyButton<'a, Message, Theme, Renderer>
 where
     Message: 'a + Clone,
-    Theme: Catalog,
     Renderer: renderer::Renderer,
 {
     fn tag(&self) -> tree::Tag {
@@ -197,16 +188,16 @@ where
             _ => {}
         }
 
+        let state = tree.state.downcast_ref::<State>();
+
         let current_status = if self.on_press.is_none() {
             Status::Disabled
+        } else if state.is_pressed {
+            Status::Pressed
         } else if cursor.is_over(layout.bounds()) {
-            let state = tree.state.downcast_ref::<State>();
-
-            if state.is_pressed {
-                Status::Pressed
-            } else {
-                Status::Hovered
-            }
+            Status::Hovered
+        } else if self.is_toggled {
+            Status::Toggled
         } else {
             Status::Active
         };
@@ -229,7 +220,7 @@ where
     ) {
         let bounds = layout.bounds();
         let content_layout = layout.children().next().unwrap();
-        let style = theme.style(&self.class, self.status.unwrap_or(Status::Disabled));
+        let style = (self.style_fn)(theme, self.status.unwrap_or(Status::Disabled));
 
         if style.background.is_some() || style.border.width > 0.0 || style.shadow.color.a > 0.0 {
             renderer.fill_quad(
@@ -271,7 +262,6 @@ where
     Message: 'a + Clone,
     Theme: 'a,
     Renderer: renderer::Renderer + 'a,
-    Theme: Catalog + 'a,
 {
     fn from(key_button: KeyButton<'a, Message, Theme, Renderer>) -> Self {
         Self::new(key_button)
@@ -290,6 +280,7 @@ pub enum Status {
     Active,
     Hovered,
     Pressed,
+    Toggled,
     Disabled,
 }
 
@@ -320,72 +311,5 @@ impl Default for Style {
             shadow: Shadow::default(),
             snap: false,
         }
-    }
-}
-
-pub trait Catalog {
-    type Class<'a>;
-    fn default<'a>() -> Self::Class<'a>;
-    fn style(&self, class: &Self::Class<'_>, status: Status) -> Style;
-}
-
-pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme, Status) -> Style + 'a>;
-
-impl Catalog for Theme {
-    type Class<'a> = StyleFn<'a, Self>;
-
-    fn default<'a>() -> Self::Class<'a> {
-        Box::new(primary)
-    }
-
-    fn style(&self, class: &Self::Class<'_>, status: Status) -> Style {
-        class(self, status)
-    }
-}
-
-pub fn primary(theme: &Theme, status: Status) -> Style {
-    let palette = theme.extended_palette();
-    let base = styled(palette.primary.base);
-
-    match status {
-        Status::Active | Status::Pressed => base,
-        Status::Hovered => Style {
-            background: Some(Background::Color(palette.primary.strong.color)),
-            ..base
-        },
-        Status::Disabled => disabled(base),
-    }
-}
-
-pub fn secondary(theme: &Theme, status: Status) -> Style {
-    let palette = theme.extended_palette();
-    let base = styled(palette.secondary.base);
-
-    match status {
-        Status::Active | Status::Pressed => base,
-        Status::Hovered => Style {
-            background: Some(Background::Color(palette.secondary.strong.color)),
-            ..base
-        },
-        Status::Disabled => disabled(base),
-    }
-}
-
-fn styled(pair: palette::Pair) -> Style {
-    Style {
-        background: Some(Background::Color(pair.color)),
-        text_color: pair.text,
-        border: border::rounded(2),
-        ..Style::default()
-    }
-}
-
-fn disabled(style: Style) -> Style {
-    Style {
-        background: style
-            .background
-            .map(|background| background.scale_alpha(0.5)),
-        text_color: style.text_color.scale_alpha(0.5),
-        ..style
     }
 }

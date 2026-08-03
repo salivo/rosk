@@ -1,24 +1,17 @@
-use crate::widgets::key_button::{Status, Style};
-use iced::{Background, Border, Color, Theme};
-
-pub mod default;
+use iced::{Color, Theme};
 
 #[derive(Clone, Copy)]
-pub struct KeyboardTheme {
-    pub background: Color,
-    pub padding: f32,
-    pub spacing: f32,
-
-    pub key: KeyTheme,
-}
-#[derive(Clone, Copy)]
-pub struct KeyTheme {
-    pub primary: KeyStateColors,
-    pub secondary: KeyStateColors,
+pub struct KeyGeometry {
     pub border_radius: f32,
     pub border_width: f32,
-    // pub shadow: ShadowStyle,
     pub font_size: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct KeyboardGeometry {
+    pub padding: f32,
+    pub spacing: f32,
+    pub key: KeyGeometry,
 }
 #[derive(Clone, Copy)]
 pub struct KeyStateColors {
@@ -27,45 +20,51 @@ pub struct KeyStateColors {
     pub border_color: Color,
     pub hovered_background: Color,
     pub pressed_background: Color,
+    pub toggled_background: Color,
 }
 
-impl KeyTheme {
-    pub fn primary_style(&self, _theme: &Theme, status: Status) -> Style {
-        let ks = &self.primary;
-        let bg = match status {
-            Status::Active => ks.background,
-            Status::Hovered => ks.hovered_background,
-            Status::Pressed => ks.pressed_background,
-            Status::Disabled => ks.background.scale_alpha(0.5),
-        };
-        Style {
-            background: Some(Background::Color(bg)),
-            text_color: ks.text_color,
-            border: Border {
-                radius: self.border_radius.into(),
-                width: self.border_width,
-                color: ks.border_color,
-            },
-            ..Style::default()
-        }
-    }
-    pub fn secondary_style(&self, _theme: &Theme, status: Status) -> Style {
-        let ks = &self.secondary;
-        let bg = match status {
-            Status::Active => ks.background,
-            Status::Hovered => ks.hovered_background,
-            Status::Pressed => ks.pressed_background,
-            Status::Disabled => ks.background.scale_alpha(0.5),
-        };
-        Style {
-            background: Some(Background::Color(bg)),
-            text_color: ks.text_color,
-            border: Border {
-                radius: self.border_radius.into(),
-                width: self.border_width,
-                color: ks.border_color,
-            },
-            ..Style::default()
+#[derive(Clone, Copy)]
+pub struct KeyPalette {
+    pub primary: KeyStateColors,
+    pub secondary: KeyStateColors,
+    pub accent: KeyStateColors,
+}
+
+#[derive(Clone, Copy)]
+pub struct KeyboardPalette {
+    pub background: Color,
+    pub key: KeyPalette,
+}
+
+#[derive(Clone, Copy)]
+pub struct KeyboardTheme {
+    pub dark: KeyboardPalette,
+    pub light: KeyboardPalette,
+    pub geometry: KeyboardGeometry,
+}
+
+impl KeyboardTheme {
+    pub fn get_palette(self, _theme: &Theme) -> KeyboardPalette {
+        match _theme {
+            iced::Theme::Light => self.light,
+            _ => self.dark,
         }
     }
 }
+
+macro_rules! define_themes {
+    ($($name:ident),* $(,)?) => {
+        $(pub mod $name;)*
+        pub fn available_themes() -> &'static [&'static str] {
+            &[$(stringify!($name)),*]
+        }
+        pub fn get_theme(name: &str) -> Option<KeyboardTheme> {
+            match name {
+                $(stringify!($name) => Some($name::new()),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+define_themes!(default, terminal_punk);
