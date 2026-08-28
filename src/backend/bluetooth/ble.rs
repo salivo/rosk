@@ -63,16 +63,22 @@ const PROTOCOL_MODE: &str = "00002a4e-0000-1000-8000-00805f9b34fb";
 const BATTERY_LEVEL: &str = "00002a19-0000-1000-8000-00805f9b34fb";
 const PNP_ID: &str = "00002a50-0000-1000-8000-00805f9b34fb";
 
-pub async fn ble_task(
-    mut cmd_rx: mpsc::Receiver<BleCommand>,
-    report_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<[u8; 8]>>>,
-    passkey_sender: Arc<Mutex<Option<oneshot::Sender<u32>>>>,
-) -> bluer::Result<()> {
+struct BleHandles {
+    _agent_handle: bluer::agent::AgentHandle,
+    _app_handle: bluer::gatt::local::ApplicationHandle,
+    _adv_handle: bluer::adv::AdvertisementHandle,
+}
+
+async fn register_ble(
+    report_rx: &Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<[u8; 8]>>>,
+    passkey_sender: &Arc<Mutex<Option<oneshot::Sender<u32>>>>,
+) -> bluer::Result<(bluer::Session, BleHandles)> {
     let session = bluer::Session::new().await?;
     let adapter = session.default_adapter().await?;
     adapter.set_powered(true).await?;
     adapter.set_pairable(true).await?;
     adapter.set_pairable_timeout(0).await?;
+
     let passkey_sender_clone = passkey_sender.clone();
     let agent = Agent {
         request_default: true,
@@ -265,11 +271,43 @@ pub async fn ble_task(
     };
 
     let _adv_handle = adapter.advertise(le_advertisement).await?;
+
+    Ok((
+        session,
+        BleHandles {
+            _agent_handle,
+            _app_handle,
+            _adv_handle,
+        },
+    ))
+}
+
+pub async fn ble_task(
+    mut cmd_rx: mpsc::Receiver<BleCommand>,
+    report_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<[u8; 8]>>>,
+    passkey_sender: Arc<Mutex<Option<oneshot::Sender<u32>>>>,
+) -> bluer::Result<()> {
+    let (session, handles) = register_ble(&report_rx, &passkey_sender).await?;
+    let mut active: Option<(bluer::Session, BleHandles)> = Some((session, handles));
+
     while let Some(msg) = cmd_rx.recv().await {
         match msg {
-            BleCommand::Disconnect => {
-                println!("Received disconnect command");
-                break;
+            BleCommand::Sleep => {
+                active = None;
+            }
+            BleCommand::Wake => {
+                if active.is_some() {
+                    continue;
+                }
+                match register_ble(&report_rx, &passkey_sender).await {
+                    Ok((s, h)) => {
+                        active = Some((s, h));
+                        println!("BLE: re-registered successfully");
+                    }
+                    Err(e) => {
+                        eprintln!("BLE: failed to re-register after wake: {e}");
+                    }
+                }
             }
         }
     }

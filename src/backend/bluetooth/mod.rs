@@ -7,7 +7,8 @@ use tokio::sync::mpsc;
 use tokio::{runtime::Runtime, sync::oneshot};
 
 enum BleCommand {
-    Disconnect,
+    Sleep,
+    Wake,
 }
 
 pub struct BackendEngine {
@@ -26,9 +27,13 @@ impl BackendEngine {
         let passkey_sender = Arc::new(Mutex::new(None::<oneshot::Sender<u32>>));
         let task_passkey_sender = passkey_sender.clone();
 
+        let sleep_cmd_tx = cmd_tx.clone();
+
         thread::spawn(move || {
             let rt = Runtime::new().unwrap();
-            let _ = rt.block_on(async {
+            rt.block_on(async {
+                tokio::spawn(sleep_watcher(sleep_cmd_tx));
+
                 if let Err(e) = ble_task(cmd_rx, report_rx, task_passkey_sender).await {
                     eprintln!("BLE task failed: {:?}", e);
                 }
@@ -106,4 +111,55 @@ fn collect_pin(keycode: KeyCode) -> Option<u32> {
         buffer.push(keycode.character);
     }
     None
+}
+
+async fn sleep_watcher(cmd_tx: mpsc::Sender<BleCommand>) {
+    use futures::StreamExt;
+
+    let connection = match zbus::Connection::system().await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Failed to connect to system D-Bus: {e}");
+            return;
+        }
+    };
+
+    let proxy: zbus::Proxy<'_> = match zbus::proxy::Builder::new(&connection)
+        .destination("org.freedesktop.login1")
+        .unwrap()
+        .path("/org/freedesktop/login1")
+        .unwrap()
+        .interface("org.freedesktop.login1.Manager")
+        .unwrap()
+        .build()
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed to create logind proxy: {e}");
+            return;
+        }
+    };
+
+    let mut stream = match proxy.receive_signal("PrepareForSleep").await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to subscribe to PrepareForSleep: {e}");
+            return;
+        }
+    };
+    while let Some(signal) = stream.next().await {
+        match signal.body().deserialize::<(bool,)>() {
+            Ok((going_to_sleep,)) => {
+                if going_to_sleep {
+                    let _ = cmd_tx.send(BleCommand::Sleep).await;
+                } else {
+                    let _ = cmd_tx.send(BleCommand::Wake).await;
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to parse PrepareForSleep signal: {e}");
+            }
+        }
+    }
 }
