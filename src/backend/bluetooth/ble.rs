@@ -1,3 +1,4 @@
+use bluer::Adapter;
 use bluer::agent::Agent;
 use bluer::gatt::local::{
     Application, Characteristic, CharacteristicNotify, CharacteristicNotifyMethod,
@@ -5,8 +6,10 @@ use bluer::gatt::local::{
 };
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use crate::backend::bluetooth::BleCommand;
 
@@ -67,12 +70,13 @@ struct BleHandles {
     _agent_handle: bluer::agent::AgentHandle,
     _app_handle: bluer::gatt::local::ApplicationHandle,
     _adv_handle: bluer::adv::AdvertisementHandle,
+    _abort_tx: tokio::sync::watch::Sender<()>,
 }
 
 async fn register_ble(
     report_rx: &Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<[u8; 8]>>>,
     passkey_sender: &Arc<Mutex<Option<oneshot::Sender<u32>>>>,
-) -> bluer::Result<(bluer::Session, BleHandles)> {
+) -> bluer::Result<(bluer::Session, Adapter, BleHandles)> {
     let session = bluer::Session::new().await?;
     let adapter = session.default_adapter().await?;
     adapter.set_powered(true).await?;
@@ -104,6 +108,7 @@ async fn register_ble(
         adapter.address().await?
     );
     let report_rx_notify = report_rx.clone();
+    let (abort_tx, abort_rx) = tokio::sync::watch::channel(());
 
     let app = Application {
         services: vec![
@@ -178,24 +183,26 @@ async fn register_ble(
                             method: CharacteristicNotifyMethod::Fun(Box::new(
                                 move |mut notifier| {
                                     let rx = report_rx_notify.clone();
+                                    let mut abort_rx = abort_rx.clone();
                                     Box::pin(async move {
                                         println!(">>> Notify session started");
                                         let mut rx = rx.lock().await;
                                         loop {
-                                            let report = match rx.recv().await {
-                                                Some(r) => r,
-                                                None => break,
+                                            let report = tokio::select! {
+                                                r = rx.recv() => match r {
+                                                    Some(r) => r,
+                                                    None => break,
+                                                },
+                                                _ = notifier.stopped() => break,
+                                                _ = abort_rx.changed() => break,
                                             };
-
-                                            if notifier.is_stopped() {
-                                                break;
-                                            }
 
                                             if let Err(e) = notifier.notify(report.to_vec()).await {
                                                 eprintln!("Notify error: {e}");
                                                 break;
                                             }
                                         }
+                                        println!("<<< Notify session ended");
                                     })
                                 },
                             )),
@@ -274,12 +281,67 @@ async fn register_ble(
 
     Ok((
         session,
+        adapter,
         BleHandles {
             _agent_handle,
             _app_handle,
             _adv_handle,
+            _abort_tx: abort_tx,
         },
     ))
+}
+
+async fn reconnect_watcher(adapter: Adapter) {
+    let path = format!(
+        "{}/.rosk_last_device",
+        std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())
+    );
+
+    let mut last_addr = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<bluer::Address>().ok());
+
+    if let Some(addr) = last_addr {
+        println!("BLE: loaded last device {addr} from {path}");
+    }
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let mut currently_connected = None;
+        if let Ok(addrs) = adapter.device_addresses().await {
+            for addr in addrs {
+                if let Ok(device) = adapter.device(addr) {
+                    if device.is_connected().await.unwrap_or(false) {
+                        currently_connected = Some(addr);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(addr) = currently_connected {
+            if last_addr != Some(addr) {
+                println!("BLE: new active device {addr}, saving to {path}");
+                last_addr = Some(addr);
+                let _ = std::fs::write(&path, addr.to_string());
+            }
+        } else if let Some(addr) = last_addr {
+            if let Ok(device) = adapter.device(addr) {
+                match device.connect().await {
+                    Ok(_) => println!("BLE: successfully reconnected to {addr}"),
+                    Err(e) => {
+                        let err_msg = e.to_string();
+                        if !err_msg.contains("In Progress")
+                            && !err_msg.contains("Already Connected")
+                        {
+                            eprintln!("BLE: failed to connect to {addr}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub async fn ble_task(
@@ -287,21 +349,28 @@ pub async fn ble_task(
     report_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<[u8; 8]>>>,
     passkey_sender: Arc<Mutex<Option<oneshot::Sender<u32>>>>,
 ) -> bluer::Result<()> {
-    let (session, handles) = register_ble(&report_rx, &passkey_sender).await?;
-    let mut active: Option<(bluer::Session, BleHandles)> = Some((session, handles));
+    let (session, adapter, handles) = register_ble(&report_rx, &passkey_sender).await?;
+    let watcher = tokio::spawn(reconnect_watcher(adapter));
+    let mut active: Option<(bluer::Session, BleHandles, JoinHandle<()>)> =
+        Some((session, handles, watcher));
 
     while let Some(msg) = cmd_rx.recv().await {
         match msg {
             BleCommand::Sleep => {
-                active = None;
+                if let Some((_, _, watcher)) = active.take() {
+                    watcher.abort();
+                }
+                println!("BLE: going to sleep, dropped handles");
             }
             BleCommand::Wake => {
                 if active.is_some() {
                     continue;
                 }
+                println!("BLE: waking up, re-registering");
                 match register_ble(&report_rx, &passkey_sender).await {
-                    Ok((s, h)) => {
-                        active = Some((s, h));
+                    Ok((s, a, h)) => {
+                        let w = tokio::spawn(reconnect_watcher(a));
+                        active = Some((s, h, w));
                         println!("BLE: re-registered successfully");
                     }
                     Err(e) => {

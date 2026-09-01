@@ -116,50 +116,72 @@ fn collect_pin(keycode: KeyCode) -> Option<u32> {
 async fn sleep_watcher(cmd_tx: mpsc::Sender<BleCommand>) {
     use futures::StreamExt;
 
-    let connection = match zbus::Connection::system().await {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Failed to connect to system D-Bus: {e}");
-            return;
-        }
-    };
+    let mut was_sleeping = false;
 
-    let proxy: zbus::Proxy<'_> = match zbus::proxy::Builder::new(&connection)
-        .destination("org.freedesktop.login1")
-        .unwrap()
-        .path("/org/freedesktop/login1")
-        .unwrap()
-        .interface("org.freedesktop.login1.Manager")
-        .unwrap()
-        .build()
-        .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("Failed to create logind proxy: {e}");
-            return;
-        }
-    };
+    loop {
+        let connection = match zbus::Connection::system().await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Failed to connect to system D-Bus: {e}, retrying in 2s");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
 
-    let mut stream = match proxy.receive_signal("PrepareForSleep").await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to subscribe to PrepareForSleep: {e}");
-            return;
+        let proxy: zbus::Proxy<'_> = match zbus::proxy::Builder::new(&connection)
+            .destination("org.freedesktop.login1")
+            .unwrap()
+            .path("/org/freedesktop/login1")
+            .unwrap()
+            .interface("org.freedesktop.login1.Manager")
+            .unwrap()
+            .build()
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Failed to create logind proxy: {e}, retrying in 2s");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
+        let mut stream = match proxy.receive_signal("PrepareForSleep").await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Failed to subscribe to PrepareForSleep: {e}, retrying in 2s");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
+        if was_sleeping {
+            println!("D-Bus reconnected after sleep, sending Wake");
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let _ = cmd_tx.send(BleCommand::Wake).await;
+            was_sleeping = false;
         }
-    };
-    while let Some(signal) = stream.next().await {
-        match signal.body().deserialize::<(bool,)>() {
-            Ok((going_to_sleep,)) => {
-                if going_to_sleep {
-                    let _ = cmd_tx.send(BleCommand::Sleep).await;
-                } else {
-                    let _ = cmd_tx.send(BleCommand::Wake).await;
+
+        println!("Listening for sleep/wake signals");
+        while let Some(signal) = stream.next().await {
+            match signal.body().deserialize::<(bool,)>() {
+                Ok((going_to_sleep,)) => {
+                    if going_to_sleep {
+                        println!("System going to sleep — tearing down BLE");
+                        let _ = cmd_tx.send(BleCommand::Sleep).await;
+                        was_sleeping = true;
+                    } else {
+                        println!("System waking up — re-registering BLE");
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        let _ = cmd_tx.send(BleCommand::Wake).await;
+                        was_sleeping = false;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Failed to parse PrepareForSleep signal: {e}");
                 }
             }
-            Err(e) => {
-                eprintln!("Failed to parse PrepareForSleep signal: {e}");
-            }
         }
+        eprintln!("D-Bus signal stream ended, reconnecting...");
     }
 }
